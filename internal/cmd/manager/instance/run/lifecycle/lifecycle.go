@@ -46,6 +46,23 @@ type PostgresLifecycle struct {
 	// postmasterExited is set when the postmaster of the current session
 	// exited, while the session can still run its cleanup
 	postmasterExited atomic.Bool
+
+	// onStopped runs when the postmaster session ended for good, before Start
+	// returns and the instance manager stops renewing the primary lease
+	onStopped func(context.Context)
+}
+
+// OnStopped sets what runs when PostgreSQL stopped for good, before the
+// instance manager exits
+func (i *PostgresLifecycle) OnStopped(onStopped func(context.Context)) *PostgresLifecycle {
+	i.onStopped = onStopped
+	return i
+}
+
+func (i *PostgresLifecycle) stopped(ctx context.Context) {
+	if i.onStopped != nil {
+		i.onStopped(ctx)
+	}
 }
 
 // NewPostgres creates a new PostgresLifecycle
@@ -122,6 +139,7 @@ func (i *PostgresLifecycle) Start(ctx context.Context) error {
 			case err := <-postMasterErrChan:
 				pgStopHandler(err)
 				if !i.instance.MightBeUnavailable() {
+					i.stopped(ctx)
 					return err
 				}
 
@@ -159,6 +177,21 @@ func (i *PostgresLifecycle) Start(ctx context.Context) error {
 				if err := i.instance.TryShuttingDownSmartFast(ctx); err != nil {
 					contextLogger.Error(err, "error while shutting down instance, proceeding")
 				}
+				// The hook runs only once the postmaster session ended: PostgreSQL
+				// may have stopped before the signal, e.g. for a switchover, and it
+				// may also not be started yet
+				if postMasterErrChan != nil {
+					select {
+					case exitStatus := <-postMasterErrChan:
+						pgStopHandler(exitStatus)
+					case <-time.After(5 * time.Second):
+					}
+				}
+				// A slow cleanup of the session can delay its exit status after
+				// the postmaster exited
+				if postMasterErrChan == nil || i.postmasterExited.Load() {
+					i.stopped(ctx)
+				}
 				return nil
 
 			case req := <-i.instance.GetInstanceCommandChan():
@@ -184,6 +217,9 @@ func (i *PostgresLifecycle) Start(ctx context.Context) error {
 						// PostgreSQL is stopped. Exiting releases the primary lease, and
 						// the next instance manager demotes this former primary.
 						contextLogger.Info("The fence was lifted on a former primary, exiting so that it restarts as a replica")
+						// A cleanly stopped former primary: publish its final position
+						// while this instance manager still renews the primary lease
+						i.stopped(ctx)
 						return nil
 					}
 					// A postmaster session is still active, for example one that was
